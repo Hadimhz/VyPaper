@@ -1,0 +1,17 @@
+--- a/net/minecraft/server/waypoints/ServerWaypointManager.java
++++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
+@@ -78,10 +_,10 @@
+     }
+ 
+     public void removePlayer(ServerPlayer player) {
+-        this.connections.row(player).values().removeIf(connection -> {
+-            connection.disconnect();
+-            return true;
+-        });
++        Map<WaypointTransmitter, WaypointTransmitter.Connection> row = this.connections.row(player);
++        // Copy values to avoid ConcurrentModificationException - disconnect() may modify the map
++        new java.util.ArrayList<>(row.values()).forEach(WaypointTransmitter.Connection::disconnect);
++        row.clear();
+         this.untrackWaypoint((WaypointTransmitter)player);
+         this.players.remove(player);
+     }

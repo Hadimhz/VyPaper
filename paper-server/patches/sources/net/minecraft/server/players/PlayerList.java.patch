@@ -86,7 +86,7 @@
          serverGamePacketListenerImpl.send(new ClientboundChangeDifficultyPacket(levelData.getDifficulty(), levelData.isDifficultyLocked()));
          serverGamePacketListenerImpl.send(new ClientboundPlayerAbilitiesPacket(player.getAbilities()));
          serverGamePacketListenerImpl.send(new ClientboundSetHeldSlotPacket(player.getInventory().getSelectedSlot()));
-@@ -203,24 +_,129 @@
+@@ -203,24 +_,132 @@
              mutableComponent = Component.translatable("multiplayer.player.joined.renamed", player.getDisplayName(), string);
          }
  
@@ -217,6 +217,9 @@
 +            );
 +        }
 +        // Paper end - Send empty chunk
++        // Paper start - PlayerSpawnCompleteEvent
++        new org.bukkit.event.player.PlayerSpawnCompleteEvent(player.getBukkitEntity()).callEvent();
++        // Paper end
      }
  
      public void updateEntireScoreboard(ServerScoreboard scoreboard, ServerPlayer player) {
