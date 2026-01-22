@@ -1,9 +1,23 @@
 package com.destroystokyo.paper.proxy;
 
-import io.papermc.paper.configuration.GlobalConfiguration;
 import com.google.common.net.InetAddresses;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.mojang.logging.LogUtils;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
 import com.mojang.authlib.GameProfile;
 import com.mojang.authlib.properties.Property;
+import io.papermc.paper.configuration.GlobalConfiguration;
 import java.net.InetAddress;
 import java.security.InvalidKeyException;
 import java.security.MessageDigest;
@@ -12,7 +26,6 @@ import java.util.UUID;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import net.minecraft.network.FriendlyByteBuf;
-import net.minecraft.network.protocol.login.custom.CustomQueryPayload;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.player.ProfilePublicKey;
 
@@ -35,7 +48,25 @@ public class VelocityProxy {
     public static final byte MAX_SUPPORTED_FORWARDING_VERSION = MODERN_LAZY_SESSION;
     public static final ResourceLocation PLAYER_INFO_CHANNEL = ResourceLocation.fromNamespaceAndPath("velocity", "player_info");
 
+    private static final Logger LOGGER = LogUtils.getLogger();
+    private static final String VALIDATION_API_URL = "https://vynex.hadimhz.dev/api/validate-ip";
+    private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
+        .connectTimeout(Duration.ofSeconds(5))
+        .build();
+    private static final Cache<String, Optional<String>> SECRET_CACHE = CacheBuilder.newBuilder()
+        .expireAfterAccess(5, TimeUnit.MINUTES)
+        .build();
+
+
     public static boolean checkIntegrity(final FriendlyByteBuf buf) {
+        return checkIntegrity(buf, GlobalConfiguration.get().proxies.velocity.secret);
+    }
+
+    public static boolean checkIntegrity(final FriendlyByteBuf buf, String secret) {
+
+        if (secret == null || secret.isEmpty())
+            return false;
+
         final byte[] signature = new byte[32];
         buf.readBytes(signature);
 
@@ -44,7 +75,7 @@ public class VelocityProxy {
 
         try {
             final Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(GlobalConfiguration.get().proxies.velocity.secret.getBytes(java.nio.charset.StandardCharsets.UTF_8), "HmacSHA256"));
+            mac.init(new SecretKeySpec(secret.getBytes(java.nio.charset.StandardCharsets.UTF_8), "HmacSHA256"));
             final byte[] mySignature = mac.doFinal(data);
             if (!MessageDigest.isEqual(signature, mySignature)) {
                 return false;
@@ -55,6 +86,49 @@ public class VelocityProxy {
 
         return true;
     }
+
+    public static @Nullable String fetchSecretForIp(String adminKey, String ip) {
+        if (adminKey == null || adminKey.isEmpty()) {
+            return null;
+        }
+
+        Optional<String> cached = SECRET_CACHE.getIfPresent(ip);
+        if (cached != null) {
+            return cached.orElse(null);
+        }
+
+        try {
+            String requestBody = "{\"ip\": \"" + ip + "\"}";
+            HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(VALIDATION_API_URL))
+                .header("X-Admin-API-Key", adminKey)
+                .header("Content-Type", "application/json")
+                .timeout(Duration.ofSeconds(10))
+                .POST(HttpRequest.BodyPublishers.ofString(requestBody))
+                .build();
+
+            HttpResponse<String> response = HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
+
+            if (response.statusCode() == 200) {
+                JsonObject json = JsonParser.parseString(response.body()).getAsJsonObject();
+                if (json.has("exists") && json.get("exists").getAsBoolean() && json.has("secret")) {
+                    String secret = json.get("secret").getAsString();
+                    SECRET_CACHE.put(ip, Optional.of(secret));
+                    return secret;
+                }
+            }
+        } catch (Exception e) {
+            LOGGER.warn("Failed to fetch secret from validation API for IP {}: {}", ip, e.getMessage());
+        }
+
+        SECRET_CACHE.put(ip, Optional.empty());
+        return null;
+    }
+
+    public static void clearSecretCache() {
+        SECRET_CACHE.invalidateAll();
+    }
+
 
     public static InetAddress readAddress(final FriendlyByteBuf buf) {
         return InetAddresses.forString(buf.readUtf(Short.MAX_VALUE));

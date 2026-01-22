@@ -1,16 +1,31 @@
 --- a/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
 +++ b/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
-@@ -43,10 +_,19 @@
- import net.minecraft.util.StringUtil;
- import org.apache.commons.lang3.Validate;
- import org.slf4j.Logger;
-+// CraftBukkit start
+@@ -13,7 +_,6 @@
+ import java.util.Objects;
+ import java.util.concurrent.atomic.AtomicInteger;
+ import javax.annotation.Nullable;
+-import javax.crypto.Cipher;
+ import javax.crypto.SecretKey;
+ import net.minecraft.CrashReport;
+ import net.minecraft.CrashReportCategory;
+@@ -24,6 +_,8 @@
+ import net.minecraft.network.PacketSendListener;
+ import net.minecraft.network.TickablePacketListener;
+ import net.minecraft.network.chat.Component;
 +import net.minecraft.network.protocol.Packet;
 +import net.minecraft.network.protocol.PacketUtils;
+ import net.minecraft.network.protocol.configuration.ConfigurationProtocols;
+ import net.minecraft.network.protocol.cookie.ServerboundCookieResponsePacket;
+ import net.minecraft.network.protocol.login.ClientboundHelloPacket;
+@@ -42,11 +_,17 @@
+ import net.minecraft.util.RandomSource;
+ import net.minecraft.util.StringUtil;
+ import org.apache.commons.lang3.Validate;
 +import org.bukkit.craftbukkit.entity.CraftPlayer;
 +import org.bukkit.craftbukkit.util.Waitable;
 +import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
 +import org.bukkit.event.player.PlayerPreLoginEvent;
+ import org.slf4j.Logger;
  
 -public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener, TickablePacketListener {
 +public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener, TickablePacketListener, CraftPlayer.TransferCookieConnection {
@@ -67,9 +82,10 @@
 +        // Paper end - Do not allow logins while the server is shutting down
 +
          if (this.state == ServerLoginPacketListenerImpl.State.VERIFYING) {
-+            if (this.connection.isConnected()) { // Paper - prevent logins to be processed even though disconnect was called
-             this.verifyLoginAndFinishConnectionSetup(Objects.requireNonNull(this.authenticatedProfile));
+-            this.verifyLoginAndFinishConnectionSetup(Objects.requireNonNull(this.authenticatedProfile));
 -        }
++            if (this.connection.isConnected()) { // Paper - prevent logins to be processed even though disconnect was called
++                this.verifyLoginAndFinishConnectionSetup(Objects.requireNonNull(this.authenticatedProfile));
 +            } // Paper - prevent logins to be processed even though disconnect was called
 +        }
 +
@@ -95,6 +111,15 @@
      @Override
      public boolean isAcceptingMessages() {
          return this.connection.isConnected();
+@@ -94,7 +_,7 @@
+             this.connection.send(new ClientboundLoginDisconnectPacket(reason));
+             this.connection.disconnect(reason);
+         } catch (Exception var3) {
+-            LOGGER.error("Error whilst disconnecting player", (Throwable)var3);
++            LOGGER.error("Error whilst disconnecting player", var3);
+         }
+     }
+ 
 @@ -115,7 +_,13 @@
      @Override
      public void handleHello(ServerboundHelloPacket packet) {
@@ -228,8 +253,12 @@
                  }
              }
  
-@@ -222,24 +_,120 @@
-                     ? ((InetSocketAddress)remoteAddress).getAddress()
+@@ -219,27 +_,156 @@
+             private InetAddress getAddress() {
+                 SocketAddress remoteAddress = ServerLoginPacketListenerImpl.this.connection.getRemoteAddress();
+                 return ServerLoginPacketListenerImpl.this.server.getPreventProxyConnections() && remoteAddress instanceof InetSocketAddress
+-                    ? ((InetSocketAddress)remoteAddress).getAddress()
++                    ? ((InetSocketAddress) remoteAddress).getAddress()
                      : null;
              }
 -        };
@@ -295,16 +324,48 @@
      public void handleCustomQueryPacket(ServerboundCustomQueryAnswerPacket packet) {
 +        // Paper start - Add Velocity IP Forwarding Support
 +        if (io.papermc.paper.configuration.GlobalConfiguration.get().proxies.velocity.enabled && packet.transactionId() == this.velocityLoginMessageId) {
-+            ServerboundCustomQueryAnswerPacket.QueryAnswerPayload payload = (ServerboundCustomQueryAnswerPacket.QueryAnswerPayload)packet.payload();
++            ServerboundCustomQueryAnswerPacket.QueryAnswerPayload payload = (ServerboundCustomQueryAnswerPacket.QueryAnswerPayload) packet.payload();
 +            if (payload == null) {
 +                this.disconnect("This server requires you to connect with Velocity.");
 +                return;
 +            }
 +
++            com.destroystokyo.paper.proxy.VelocityProxy.clearSecretCache();
 +            net.minecraft.network.FriendlyByteBuf buf = payload.buffer;
-+            if (!com.destroystokyo.paper.proxy.VelocityProxy.checkIntegrity(buf)) {
-+                this.disconnect("Unable to verify player details");
-+                return;
++
++            final String vynexAdminKey = io.papermc.paper.configuration.GlobalConfiguration.get().proxies.velocity.vynexAdminKey;
++            if (!vynexAdminKey.isEmpty()) {
++
++                String proxyIp = null;
++                java.net.SocketAddress proxyAddr = this.connection.getRemoteAddress();
++                if (proxyAddr instanceof java.net.InetSocketAddress inetAddr) {
++                    proxyIp = inetAddr.getAddress().getHostAddress();
++                }
++
++                if (proxyIp == null) {
++                    this.disconnect("Could not fetch your Proxy IP");
++                    return;
++                }
++
++                server.server.getLogger().log(java.util.logging.Level.INFO, "Proccessing Multi-Secret Connection from: " + proxyIp);
++
++                final String apiSecret = com.destroystokyo.paper.proxy.VelocityProxy.fetchSecretForIp(vynexAdminKey, proxyIp);
++
++                if (apiSecret == null || apiSecret.isEmpty()) {
++                    this.disconnect("Proxy is not registered with VynexEvents");
++                    return;
++                }
++
++                if (!com.destroystokyo.paper.proxy.VelocityProxy.checkIntegrity(buf, apiSecret)) {
++                    this.disconnect("VynexEvents: Your proxy's secret does not match our record.");
++                    return;
++                }
++
++            } else {
++                if (!com.destroystokyo.paper.proxy.VelocityProxy.checkIntegrity(buf)) {
++                    this.disconnect("Unable to verify player details");
++                    return;
++                }
 +            }
 +
 +            int version = buf.readVarInt();
@@ -320,6 +381,7 @@
 +            this.connection.address = new java.net.InetSocketAddress(com.destroystokyo.paper.proxy.VelocityProxy.readAddress(buf), port);
 +
 +            this.authenticatedProfile = com.destroystokyo.paper.proxy.VelocityProxy.createProfile(buf);
++
 +
 +            //TODO Update handling for lazy sessions, might not even have to do anything?
 +
@@ -354,7 +416,7 @@
          this.connection.setupInboundProtocol(ConfigurationProtocols.SERVERBOUND, serverConfigurationPacketListenerImpl);
          serverConfigurationPacketListenerImpl.startConfiguration();
          this.state = ServerLoginPacketListenerImpl.State.ACCEPTED;
-@@ -252,8 +_,36 @@
+@@ -252,17 +_,46 @@
  
      @Override
      public void handleCookieResponse(ServerboundCookieResponsePacket packet) {
@@ -366,7 +428,8 @@
 +        // CraftBukkit end
          this.disconnect(ServerCommonPacketListenerImpl.DISCONNECT_UNEXPECTED_QUERY);
      }
-+
+ 
+-    public static enum State {
 +    // Spigot start
 +    protected GameProfile createOfflineProfile(String s) {
 +        java.util.UUID uuid;
@@ -388,14 +451,17 @@
 +        return gameProfile;
 +    }
 +    // Spigot end
- 
-     public static enum State {
++
++    public enum State {
          HELLO,
-@@ -261,6 +_,7 @@
+         KEY,
          AUTHENTICATING,
          NEGOTIATING,
          VERIFYING,
 +        WAITING_FOR_COOKIES, // CraftBukkit
          WAITING_FOR_DUPE_DISCONNECT,
          PROTOCOL_SWITCHING,
-         ACCEPTED;
+-        ACCEPTED;
++        ACCEPTED
+     }
+ }
